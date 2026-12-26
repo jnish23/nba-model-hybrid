@@ -100,3 +100,59 @@ def test_the_backup_never_stops_the_run(tmp_path, monkeypatch, caplog):
         def team_odds(self, **k):
             raise RuntimeError('HTTP 429')
     assert fb.fetch_team_odds(api=Boom()) == {}
+
+
+# ---------------------------------------------------------------- ESPN
+def espn_event(open_spread='-4.5', state='pre', odds=True, away=('CHA', 'Charlotte Hornets'), home=('ATL', 'Atlanta Hawks')):
+    """The parts of an ESPN scoreboard event the backup reads (CHA @ ATL, 2026-12-26, as served before the tip)."""
+    flip = open_spread[1:]
+    q = lambda **k: {when: dict(zip(('line', 'odds') if len(v) == 2 else ('odds',), v)) for when, v in k.items()}
+    block = {'provider': {'name': 'Draft Kings'},
+             'moneyline': {'home': q(close=('-216',), open=('-178',)), 'away': q(close=('+180',), open=('EVEN',))},
+             'pointSpread': {'home': q(close=('-5.5', '-106'), open=(open_spread, '-108')),
+                             'away': q(close=('+5.5', '-115'), open=(('+' if open_spread[0] == '-' else '-') + flip, '-112'))},
+             'total': {'over': q(close=('o211.5', '-107'), open=('o215.5', '-114')), 'under': q(close=('u211.5', '-113'), open=('u215.5', '-106'))}}
+    team = lambda side, t: {'homeAway': side, 'team': {'abbreviation': t[0], 'displayName': t[1]}}
+    return {'date': '2026-12-26T20:30Z', 'shortName': f'{away[0]} @ {home[0]}', 'status': {'type': {'state': state, 'shortDetail': '12/26 - 3:30 PM EST'}},
+            'competitions': [{'competitors': [team('home', home), team('away', away)], 'odds': [block] if odds else [None]}]}
+
+
+def test_espn_event_gives_the_opening_and_the_current_line_in_the_sbr_shape():
+    out = split_open_and_current(*fb.espn_event_to_sbr_games(espn_event()))
+    assert (out['odds_home_spread'], out['odds_total'], out['odds_home_ml'], out['odds_away_ml']) == (-4.5, 215.5, -178, 100)
+    assert (out['curr_odds_home_spread'], out['curr_odds_total'], out['curr_odds_home_ml'], out['curr_odds_away_ml']) == (-5.5, 211.5, -216, 180)
+    assert (out['curr_price_home_spread_odds'], out['curr_price_over_odds'], out['curr_price_under_odds']) == (-106, -107, -113)
+    assert out['open_book'] == out['curr_book'] == 'draftkings' and out['odds_open_missing'] == 0
+
+
+def test_espn_spread_with_a_flipped_sign_is_left_out_so_the_game_is_skipped_not_misread(caplog):
+    current, opening = fb.espn_event_to_sbr_games(espn_event(open_spread='+4.5'))
+    assert opening['home_spread'] == opening['away_spread'] == {} and current['home_spread'] == {'draftkings': -5.5}
+    assert split_open_and_current(current, opening)['odds_open_missing'] == 2 and 'contradicts its moneyline' in caplog.text
+
+
+def test_espn_started_games_are_left_out_and_unposted_lines_are_empty():
+    assert fb.espn_event_to_sbr_games(espn_event(state='in')) is None
+    assert not any(fb.has_lines(g) for g in fb.espn_event_to_sbr_games(espn_event(odds=False)))
+
+
+def test_espn_board_skips_malformed_events_retries_once_and_never_raises(monkeypatch):
+    replies = [None, {'events': [{'status': None}, espn_event(), espn_event(away=('UTAH', 'Utah Jazz'), home=('WSH', 'Washington Wizards'))]}]
+    monkeypatch.setattr(fb.live_feed, '_get', lambda path, params: replies.pop(0))
+    espn = fb.fetch_espn_odds('2026-12-26')
+    assert set(espn) == {('hornets', 'hawks'), ('jazz', 'wizards')}
+    assert (espn['jazz', 'wizards'][0]['away_team_abbr'], espn['jazz', 'wizards'][0]['home_team_abbr']) == ('UTA', 'WAS')
+    assert [p[0]['home_team'] for p in fb.unlisted(espn, [{'away_team': 'Charlotte Hornets', 'home_team': 'Atlanta Hawks'}])] == ['Washington Wizards']
+    monkeypatch.setattr(fb.live_feed, '_get', lambda path, params: None)
+    assert fb.fetch_espn_odds('2026-12-26') == {}
+
+
+def test_the_odds_snapshot_adds_the_pregame_lines_of_games_sbr_does_not_list(monkeypatch):
+    import pytest
+    sbr = pytest.importorskip('core.sbr')
+    from core import snapshot_odds
+    monkeypatch.setattr(sbr, 'Scoreboard', lambda **k: object())                         # SBR lists nothing: sbrscrape leaves .games unset
+    monkeypatch.setattr(fb.live_feed, '_get', lambda path, params: {'events': [espn_event()]})
+    at = dt.datetime(2026, 12, 26, 12, 30)
+    rows = [snapshot_odds.to_rows(snapshot_odds.fetch('2026-12-26', cur), at, '2026-12-26', 'x')[0] for cur in (True, False)]
+    assert [(r['book'], r['home_spread'], r['total'], r['in_game']) for r in rows] == [('draftkings', -5.5, 211.5, 0), ('draftkings', -4.5, 215.5, 0)]

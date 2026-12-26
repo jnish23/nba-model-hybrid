@@ -1,5 +1,9 @@
 """
-The Odds API as a backup for SportsbookReview (SBR) team lines.
+Backups for SportsbookReview (SBR) team lines: ESPN's free scoreboard first, then The Odds API.
+
+ESPN (fetch_espn_odds) carries DraftKings' opening AND current lines for games that have not started. It covers the games SBR does not
+list at all (since 2026-12-15 SBR's board shows NBA games only after tip-off) and the ones SBR lists without usable lines. Its openers
+equal SBR's DraftKings openers in about 95% (spread) and 91% (total) of 220 games, 2026-11-19..12-25.
 
 When SBR lists a game but has no lines for it (all five markets empty), the daily inference fills the game from The Odds API's bulk
 endpoint instead. This module is the vendor-neutral part: it turns the API's events into the SBR game shape ({market: {book: value}}),
@@ -11,6 +15,8 @@ no lines for at all, the API's line at fetch time stands in for both (the mornin
 import datetime as dt
 import logging
 
+from core import live_feed
+
 # The Odds API bookmaker key -> the book names core.odds_pick.BOOKS_PRIORITY / SBR use
 BOOK_KEYS = {'draftkings': 'draftkings', 'fanduel': 'fanduel', 'betmgm': 'betmgm', 'williamhill_us': 'caesars',
              'betrivers': 'bet_rivers_ny'}
@@ -18,6 +24,7 @@ API_BOOKMAKERS = tuple(BOOK_KEYS)                       # asked for by key: up t
 SBR_FIELDS = ('home_ml', 'away_ml', 'home_spread', 'away_spread', 'total',
               'home_spread_odds', 'away_spread_odds', 'over_odds', 'under_odds')
 SOURCE = 'theoddsapi'
+ESPN_SOURCE = 'espn'
 
 
 def _nickname(team):
@@ -102,3 +109,66 @@ def fetch_team_odds(budget_db='data/team_odds_ledger.db', raw_dir='data/raw/team
     games = index_by_matchup(response.payload, now=now)
     logging.info(f"Odds API backup: lines for {len(games)} games (cost {response.cost}, {response.remaining} credits remaining)")
     return games
+
+
+# ---------------------------------------------------------------- ESPN
+# SBR field -> (market, side, key) in the odds block of an ESPN scoreboard event
+ESPN_FIELDS = {'home_ml': ('moneyline', 'home', 'odds'), 'away_ml': ('moneyline', 'away', 'odds'),
+               'home_spread': ('pointSpread', 'home', 'line'), 'away_spread': ('pointSpread', 'away', 'line'), 'total': ('total', 'over', 'line'),
+               'home_spread_odds': ('pointSpread', 'home', 'odds'), 'away_spread_odds': ('pointSpread', 'away', 'odds'),
+               'over_odds': ('total', 'over', 'odds'), 'under_odds': ('total', 'under', 'odds')}
+
+
+def _espn_number(text):
+    """'-4.5', 'o215.5', 'EVEN' or 'PK' as a float; None when there is no number."""
+    text = str(text or '').strip().lower().lstrip('ou')
+    if text in ('even', 'pk'):
+        return 100.0 if text == 'even' else 0.0
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def espn_event_to_sbr_games(event):
+    """One ESPN scoreboard event -> (current, opening) games in the SBR shape, without lines when ESPN has none. None once the game has started."""
+    status = event['status']['type']
+    if status['state'] != 'pre':
+        return None
+    comp = event['competitions'][0]
+    team = {c['homeAway']: c['team'] for c in comp['competitors']}
+    odds = next((o for o in comp.get('odds') or [] if o), {})
+    book = str((odds.get('provider') or {}).get('name')).lower().replace(' ', '')         # 'Draft Kings' -> 'draftkings'
+
+    def game(when):
+        v = {f: _espn_number((((odds.get(market) or {}).get(side) or {}).get(when) or {}).get(key)) for f, (market, side, key) in ESPN_FIELDS.items()}
+        # ESPN sometimes stores the spread with the sign flipped (3 of 240 openers): it then contradicts its own moneyline
+        if None not in (v['home_spread'], v['home_ml'], v['away_ml']) and abs(v['home_spread']) >= 2 and (v['home_spread'] < 0) != (v['home_ml'] < v['away_ml']):
+            logging.warning(f"ESPN {when} spread {v['home_spread']:+g} for {event.get('shortName')} contradicts its moneyline; spread left out")
+            v['home_spread'] = v['away_spread'] = None
+        return {**{f: {} if x is None else {book: x} for f, x in v.items()}, 'odds_source': ESPN_SOURCE, 'date': event['date'], 'status': status.get('shortDetail'),
+                'home_team': team['home']['displayName'], 'away_team': team['away']['displayName'],
+                'home_team_abbr': live_feed.tricode(team['home']['abbreviation']), 'away_team_abbr': live_feed.tricode(team['away']['abbreviation'])}
+    return game('close'), game('open')            # before the tip ESPN calls the current line 'close'
+
+
+def fetch_espn_odds(game_date):
+    """{(away nickname, home nickname): (current, opening)} of the date's games that have not started; {} (logged) if ESPN cannot be read. Never raises."""
+    params = {'dates': str(game_date).replace('-', '')}
+    data = live_feed._get('scoreboard', params) or live_feed._get('scoreboard', params)
+    games = {}
+    for event in (data or {}).get('events') or []:
+        try:
+            pair = espn_event_to_sbr_games(event)
+        except (KeyError, IndexError, TypeError, AttributeError) as e:
+            logging.warning(f"ESPN odds: skipped a malformed event ({type(e).__name__}: {e})")
+            continue
+        if pair:
+            games[_nickname(pair[0]['away_team']), _nickname(pair[0]['home_team'])] = pair
+    return games
+
+
+def unlisted(espn, sbr_games):
+    """The (current, opening) pairs of `espn` (fetch_espn_odds) for the games that are not among `sbr_games`."""
+    listed = {(_nickname(g.get('away_team')), _nickname(g.get('home_team'))) for g in sbr_games}
+    return [pair for key, pair in espn.items() if key not in listed]

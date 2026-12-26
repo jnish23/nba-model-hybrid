@@ -92,13 +92,16 @@ def _num(v):
 
 
 def fetch(date, current_line):
+    from core.odds_fallback import fetch_espn_odds, unlisted
     from core.sbr import Scoreboard
     sb = Scoreboard(sport='NBA', date=date, current_line=current_line)  # swallows its own errors
     if not hasattr(sb, 'games'):
         # sbrscrape returns without setting .games both when no games are listed and on some errors
         logging.info(f"SBR returned no games for {date} (current_line={current_line}); "
                      "expected on off days, otherwise check for an error printed above")
-    return getattr(sb, 'games', None) or []
+    games = getattr(sb, 'games', None) or []
+    # SBR may list a game only after its tip (since 2026-12-15): ESPN has the pre-game lines of the ones it does not list
+    return games + [current if current_line else opening for current, opening in unlisted(fetch_espn_odds(date), games)]
 
 
 def to_rows(games, fetched_at, game_date, line_type):
