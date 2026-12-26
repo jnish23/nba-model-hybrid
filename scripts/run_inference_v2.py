@@ -454,6 +454,13 @@ class InferenceEngine:
         df['away_team_abbr'] = df['away_team_abbr'].replace(SBR_ABBREVIATIONS)
         df['home_team_abbr'] = df['home_team_abbr'].replace(SBR_ABBREVIATIONS)
 
+        # A game that has started has in-game lines, not the pre-game ones the model and the bets need (a past --date is a backfill: all its games are over)
+        started = set()
+        if today == now_et().strftime('%Y-%m-%d'):
+            live = nba_schedule[pd.to_numeric(nba_schedule['gameStatus'], errors='coerce') > 1]
+            started = set(zip(live['home_team_abbr'], live['away_team_abbr']))
+        df = df[[k not in started for k in zip(df['home_team_abbr'], df['away_team_abbr'])]].reset_index(drop=True)
+
         # Map team ids by exact lookup on the normalised name: an unknown name is never guessed
         lookup = self.team_lookup()
         logging.info(f"SBR Away Teams: {df['away_team'].unique()}")
@@ -498,6 +505,11 @@ class InferenceEngine:
             key = (r.home_team_abbr, r.away_team_abbr)
             if key in dropped:                      # SBR listed it but it was skipped above: that record gets the NBA game id
                 dropped[key]['game_id'] = str(r.gameId)
+                continue
+            if key in started:
+                logging.warning(f"NBA game {r.gameId} {r.away_team_abbr} @ {r.home_team_abbr} has already started; skipped (already_started)")
+                self._skip('already_started', today, r.home_team_abbr, r.away_team_abbr, game_id=str(r.gameId),
+                           detail=f"gameStatus {r.gameStatus} when the run read the schedule: its lines are no longer pre-game lines")
                 continue
             logging.warning(f"NBA game {r.gameId} {r.away_team_abbr} @ {r.home_team_abbr} is not in the odds source; skipped (no_odds)")
             self._skip('no_odds', today, r.home_team_abbr, r.away_team_abbr, game_id=str(r.gameId),

@@ -108,7 +108,7 @@ def log_bet_recommendations(db_path, rows):
 # inference_skipped_games: append-only record of every game a run did NOT predict, with the reason. Without it a game dropped
 # before prediction (no opening line, unknown team name, absent from the odds source, not on the NBA schedule) left only a log line.
 SKIPPED_TABLE = 'inference_skipped_games'
-SKIPPED_REASONS = ('missing_opening_line', 'unmapped_team', 'no_odds', 'not_on_schedule')
+SKIPPED_REASONS = ('missing_opening_line', 'unmapped_team', 'no_odds', 'not_on_schedule', 'already_started')
 SKIPPED_COLUMNS = ['game_date', 'run_ts_utc', 'game_id', 'home_team', 'away_team', 'reason', 'detail']
 # game_id is NULL for a game the NBA schedule does not list (not_on_schedule, and SBR rows dropped before they could be matched),
 # so it cannot be part of the key: one row per run, date, matchup and reason.
