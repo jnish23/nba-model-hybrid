@@ -17,7 +17,7 @@ REM   0 : normal run, an off day (the NBA lists no games) or a re-run with nothi
 REM   1 : the run crashed (unexpected error, traceback in the log). Both later steps still run (re-run scheduler picks up unpriced
 REM       games, the publish is safe: it republishes what is in the database).
 REM   3 : TOO EARLY. Nothing was predicted, so the re-run scheduler and the dashboard publish are skipped.
-REM   4 : games are scheduled but NOTHING was predicted: the odds source (SBR) or the NBA scoreboard failed after retries ("ODDS SOURCE
+REM   4 : games are scheduled but NOTHING was predicted: the odds sources (SBR, then ESPN) or the NBA scoreboard failed after retries ("ODDS SOURCE
 REM       FAILURE" / "NBA SCHEDULE FAILURE" in the log), or every scheduled game was skipped ("ALL GAMES SKIPPED"). The re-run
 REM       scheduler is skipped: it only re-runs games already logged without a line, so with nothing logged it would write a false
 REM       "every game has its lines" status for the dashboard. The dashboard publish STILL runs: it carries the results the morning

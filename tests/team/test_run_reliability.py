@@ -62,7 +62,7 @@ def open_only(game, **drop):
 class World:
     """Fake NBA scoreboard + SBR. `schedule` rows are (gameId, away tricode, home tricode); boards are lists of SBR game dicts or an
     Exception / list per attempt. Counts the calls so a test can see the retries (and that The Odds API was never asked)."""
-    def __init__(self, monkeypatch, schedule, curr=None, opened=None, schedule_error=None):
+    def __init__(self, monkeypatch, schedule, curr=None, opened=None, schedule_error=None, espn=()):
         self.schedule, self.schedule_error = schedule, schedule_error
         self.curr_attempts = curr if isinstance(curr, list) and curr and isinstance(curr[0], (list, Exception)) else [curr or []]
         self.open_attempts = opened if isinstance(opened, list) and opened and isinstance(opened[0], (list, Exception)) else [opened or []]
@@ -101,6 +101,8 @@ class World:
             world.calls.odds_api += 1
             return {}
         monkeypatch.setattr(rm, 'fetch_team_odds', no_odds_api)
+        # `espn`: (current, opening) pairs of SBR-shaped games; empty = ESPN unavailable
+        monkeypatch.setattr(rm, 'fetch_espn_odds', lambda date: {(c['away_team'].lower().split()[-1], c['home_team'].lower().split()[-1]): (c, o) for c, o in espn})
 
 
 @pytest.fixture()
@@ -201,6 +203,40 @@ def test_games_without_any_sbr_line_still_use_the_odds_api_fallback_once(engine_
     assert eng.run() == 0
     assert w.calls.odds_api == 1                                             # one bulk call covers both games, as before
     assert len(engine_factory.logged) == 2                                   # predicted without odds, as before (the re-run picks them up)
+
+
+def espn_pair(away, home, away_abbr, home_abbr, **kw):
+    """(current, opening) as core.odds_fallback.fetch_espn_odds returns them; the opener is 1 point off the current spread."""
+    return tuple({**sbr_game(away, home, away_abbr, home_abbr, spread=s, **kw), 'odds_source': 'espn'} for s in (-4.0, -3.0))
+
+
+E_BOS_NYK = espn_pair('Boston Celtics', 'New York Knicks', 'BOS', 'NYK')
+E_LAL_LAC = espn_pair('Los Angeles Lakers', 'LA Clippers', 'LAL', 'LAC')
+
+
+def test_an_empty_sbr_board_is_covered_by_espn_with_its_opening_line_as_the_model_input(engine_factory, monkeypatch, caplog):
+    w = World(monkeypatch, schedule=SCHEDULE, curr=[], espn=[E_BOS_NYK, E_LAL_LAC])
+    assert engine_factory.make().run() == 0
+    log = table(engine_factory.db, 'bet_recommendations_log')
+    assert set(log['odds_source']) == {'espn'} and set(log['odds_home_spread']) == {-3.0} and set(log['curr_odds_home_spread']) == {-4.0}
+    assert len(engine_factory.logged) == 2 and w.calls.odds_api == 0 and 'ODDS SOURCE FAILURE' not in caplog.text
+
+
+def test_espn_fills_only_the_games_sbr_does_not_list_or_lists_without_an_opener(engine_factory, monkeypatch):
+    espn = [E_BOS_NYK, E_LAL_LAC]
+    World(monkeypatch, schedule=SCHEDULE, curr=[G_BOS_NYK], opened=[G_BOS_NYK], espn=espn)                       # LAL @ LAC not listed
+    assert engine_factory.make().run() == 0
+    World(monkeypatch, schedule=SCHEDULE, curr=[G_BOS_NYK, G_LAL_LAC], opened=[G_BOS_NYK], espn=espn)            # listed, opener missing
+    assert engine_factory.make().run() == 0
+    log = table(engine_factory.db, 'bet_recommendations_log').sort_values('run_ts_utc')
+    assert list(log[log.game_id == '0022600001']['odds_source']) == ['sbr', 'sbr'] and list(log[log.game_id == '0022600002']['odds_source']) == ['espn', 'espn']
+
+
+def test_a_game_only_espn_lists_without_lines_is_predicted_for_the_rerun_and_spends_no_credits(engine_factory, monkeypatch):
+    w = World(monkeypatch, schedule=SCHEDULE, curr=[], espn=[E_BOS_NYK, espn_pair('Los Angeles Lakers', 'LA Clippers', 'LAL', 'LAC', lines=False)])
+    assert engine_factory.make().run() == 0
+    assert w.calls.odds_api == 0 and len(engine_factory.logged) == 2
+    assert dict(zip(*table(engine_factory.db, 'odds_source_log')[['game_id', 'source']].T.values)) == {'0022600001': 'espn', '0022600002': 'none'}
 
 
 def test_a_failed_schedule_fetch_is_retried_and_then_exits_non_zero_not_as_an_off_day(engine_factory, monkeypatch, caplog):

@@ -12,7 +12,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.prediction_logger import PredictionLogger, SKIPPED_TABLE, log_bet_recommendations, log_skipped_games
 from core.odds_rerun import unpriced_games
-from core.odds_fallback import SOURCE, fetch_team_odds, find_game
+from core.odds_fallback import ESPN_SOURCE, SOURCE, fetch_espn_odds, fetch_team_odds, find_game, unlisted
 from team.live_odds import MARKETS, bet_log_row, split_open_and_current
 from team.live_features import align_features, build_live_game_frame
 from team.betting import (get_ml_bet, get_spread_bet, get_total_bet, DEFAULT_SPREAD_STD,
@@ -65,7 +65,7 @@ class ScheduleFetchFailure(Exception):
 
 
 class OddsSourceFailure(Exception):
-    """Games are scheduled but SBR gave nothing usable after the retries."""
+    """Games are scheduled but SBR gave nothing usable after the retries (and ESPN had nothing either)."""
 
 
 # Retries for the free sources (NBA scoreboard, SBR): 3 attempts, a short pause between them.
@@ -395,20 +395,38 @@ class InferenceEngine:
             return pd.DataFrame()
         # Direct SBR fetch: current lines for bets, opening lines for the model (team/live_odds.py)
         logging.info(f"Fetching from SBR for {today}...")
-        curr_games, open_games = fetch_sbr_boards(today, sleep_fn=sleep_fn)
+        espn = fetch_espn_odds(today)
+        try:
+            curr_games, open_games = fetch_sbr_boards(today, sleep_fn=sleep_fn)
+        except OddsSourceFailure as e:
+            if not espn:
+                raise
+            logging.warning(f"SBR gave no usable odds ({e}); ESPN covers the games that have not started")
+            curr_games, open_games = [], []
+        for current, opening in unlisted(espn, curr_games):
+            curr_games.append(current)
+            open_games.append(opening)
 
         open_map = {}
         for g in open_games:
             open_map[f"{g.get('away_team')} @ {g.get('home_team')}"] = g
 
-        # Games SBR lists without a usable line are filled from The Odds API (core/odds_fallback.py); one bulk call covers them all
+        # Games SBR lists without a usable line are filled from ESPN, then The Odds API (core/odds_fallback.py); one bulk call covers them all
+        no_lines = lambda ln: not any(pd.notna(ln[f'{prefix}{m}']) for m in MARKETS for prefix in ('odds_', 'curr_odds_'))
         api_games = None
         games = []
         for g in curr_games:
             key = f"{g.get('away_team')} @ {g.get('home_team')}"
             lines = split_open_and_current(g, open_map.get(key))
-            source = 'sbr'
-            if not any(pd.notna(lines[f'{prefix}{m}']) for m in MARKETS for prefix in ('odds_', 'curr_odds_')):
+            source = g.get('odds_source', 'sbr')
+            espn_pair = find_game(espn, g.get('away_team'), g.get('home_team'))
+            if source == 'sbr' and espn_pair and (no_lines(lines) or lines['odds_open_missing']):
+                espn_lines = split_open_and_current(*espn_pair)
+                if not no_lines(espn_lines):
+                    lines, source = espn_lines, ESPN_SOURCE
+            if no_lines(lines) and source == ESPN_SOURCE:
+                source = 'none'          # not posted yet: predicted without odds, the hourly re-run picks it up. A game SBR does not list never spends API credits
+            elif no_lines(lines):
                 # SBR has nothing usable for the game (no books, or none passing the cross-book checks): ask the API
                 if api_games is None:
                     api_games = fetch_team_odds()
@@ -419,7 +437,7 @@ class InferenceEngine:
                     logging.info(f"No usable SBR lines for {key}; using The Odds API")
                 else:
                     source = 'none'
-            elif key not in open_map:
+            elif source == 'sbr' and key not in open_map:
                 logging.warning(f"No opening line on SBR for {key}; the game is skipped (the current line is not a model input)")
             row = {
                 'gameDate': today,
@@ -483,8 +501,8 @@ class InferenceEngine:
                 continue
             logging.warning(f"NBA game {r.gameId} {r.away_team_abbr} @ {r.home_team_abbr} is not in the odds source; skipped (no_odds)")
             self._skip('no_odds', today, r.home_team_abbr, r.away_team_abbr, game_id=str(r.gameId),
-                       detail=f"on the NBA schedule (gameStatus {r.gameStatus}) but SBR has no row for it after the merge on the team "
-                              f"abbreviations; SBR rows not matched to the schedule: {leftovers}")
+                       detail=f"on the NBA schedule (gameStatus {r.gameStatus}) but SBR and ESPN have no row for it after the merge on the team "
+                              f"abbreviations; rows not matched to the schedule: {leftovers}")
         for hab, aab, home, away in off_schedule:
             logging.warning(f"SBR lists {away} @ {home} ({aab} @ {hab}) but the NBA schedule for {today} does not; skipped (not_on_schedule)")
             self._skip('not_on_schedule', today, home, away, detail=f"listed by SBR as {aab} @ {hab}; not on the NBA scoreboard for {today}")
@@ -604,7 +622,7 @@ class InferenceEngine:
             logging.error(f"Explanations failed (predictions are unaffected): {e}", exc_info=True)
 
     def log_odds_sources(self, games):
-        """Which source priced each game today (sbr / theoddsapi / none), kept in odds_source_log so the backup's use can be reviewed."""
+        """Which source priced each game today (sbr / espn / theoddsapi / none), kept in odds_source_log so the backup's use can be reviewed."""
         try:
             rows = [(str(r.gameId), str(r.gameDate), r.odds_source, datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
                     for r in games.itertuples() if isinstance(getattr(r, 'odds_source', None), str)]
@@ -612,9 +630,10 @@ class InferenceEngine:
                 conn.execute("CREATE TABLE IF NOT EXISTS odds_source_log (game_id TEXT, game_date TEXT, source TEXT, ts_utc TEXT, "
                              "PRIMARY KEY (game_id, ts_utc))")
                 conn.executemany("INSERT OR IGNORE INTO odds_source_log VALUES (?,?,?,?)", rows)
-            used = [r[0] for r in rows if r[2] == SOURCE]
-            if used:
-                logging.info(f"{len(used)} game(s) priced by The Odds API instead of SBR")
+            for source, name in ((ESPN_SOURCE, 'ESPN'), (SOURCE, 'The Odds API')):
+                used = [r[0] for r in rows if r[2] == source]
+                if used:
+                    logging.info(f"{len(used)} game(s) priced by {name} instead of SBR")
         except Exception as e:                       # bookkeeping only: never stops the run
             logging.warning(f"Could not log the odds sources: {e}")
 
@@ -651,7 +670,7 @@ class InferenceEngine:
             return EXIT_NO_INPUTS
         except OddsSourceFailure as e:
             logging.error(f"ODDS SOURCE FAILURE: games are on the NBA schedule but SBR gave no usable odds after {SOURCE_ATTEMPTS} attempts "
-                          f"({e}). Nothing was predicted: this is NOT an off day.")
+                          f"({e}) and ESPN listed no game that has not started. Nothing was predicted: this is NOT an off day.")
             return EXIT_NO_INPUTS
         if games_df.empty:
             logging.info("No games found today.")                  # the NBA schedule lists none: a clean off day
