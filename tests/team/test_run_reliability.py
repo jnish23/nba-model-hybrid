@@ -62,7 +62,7 @@ def open_only(game, **drop):
 class World:
     """Fake NBA scoreboard + SBR. `schedule` rows are (gameId, away tricode, home tricode); boards are lists of SBR game dicts or an
     Exception / list per attempt. Counts the calls so a test can see the retries (and that The Odds API was never asked)."""
-    def __init__(self, monkeypatch, schedule, curr=None, opened=None, schedule_error=None, espn=()):
+    def __init__(self, monkeypatch, schedule, curr=None, opened=None, schedule_error=None, espn=(), started=()):
         self.schedule, self.schedule_error = schedule, schedule_error
         self.curr_attempts = curr if isinstance(curr, list) and curr and isinstance(curr[0], (list, Exception)) else [curr or []]
         self.open_attempts = opened if isinstance(opened, list) and opened and isinstance(opened[0], (list, Exception)) else [opened or []]
@@ -80,7 +80,7 @@ class World:
                     raise err
 
             def get_data_frames(self):
-                rows = [{'gameId': gid, 'gameCode': f'20261111/{a}{h}', 'gameStatus': 1, 'gameTimeUTC': '2026-11-12T00:30:00Z'}
+                rows = [{'gameId': gid, 'gameCode': f'20261111/{a}{h}', 'gameStatus': 2 if gid in started else 1, 'gameTimeUTC': '2026-11-12T00:30:00Z'}
                         for gid, a, h in world.schedule]
                 return [pd.DataFrame(), pd.DataFrame(rows, columns=['gameId', 'gameCode', 'gameStatus', 'gameTimeUTC'])]
 
@@ -237,6 +237,30 @@ def test_a_game_only_espn_lists_without_lines_is_predicted_for_the_rerun_and_spe
     assert engine_factory.make().run() == 0
     assert w.calls.odds_api == 0 and len(engine_factory.logged) == 2
     assert dict(zip(*table(engine_factory.db, 'odds_source_log')[['game_id', 'source']].T.values)) == {'0022600001': 'espn', '0022600002': 'none'}
+
+
+def test_a_game_that_has_started_is_skipped_so_its_in_game_line_is_never_used(engine_factory, monkeypatch):
+    boards = dict(schedule=SCHEDULE, curr=[G_BOS_NYK, G_LAL_LAC], opened=[G_BOS_NYK, G_LAL_LAC])
+    World(monkeypatch, **boards, started=['0022600001'])
+    assert engine_factory.make().run() == 0
+    assert list(table(engine_factory.db, 'bet_recommendations_log')['game_id']) == ['0022600002']
+    skipped = table(engine_factory.db, 'inference_skipped_games')
+    assert list(zip(skipped['game_id'], skipped['reason'])) == [('0022600001', 'already_started')]
+
+
+def test_started_games_no_source_lists_and_a_slate_that_has_all_started(engine_factory, monkeypatch):
+    World(monkeypatch, schedule=SCHEDULE, curr=[], espn=[E_LAL_LAC], started=['0022600001'])                     # SBR down, ESPN leaves started games out
+    assert engine_factory.make().run() == 0
+    World(monkeypatch, schedule=SCHEDULE, curr=[G_BOS_NYK, G_LAL_LAC], opened=[G_BOS_NYK, G_LAL_LAC], started=['0022600001', '0022600002'])
+    assert engine_factory.make().run() == rm.EXIT_NO_INPUTS
+    assert set(table(engine_factory.db, 'inference_skipped_games')['reason']) == {'already_started'} and len(engine_factory.logged) == 1
+
+
+def test_a_backfill_of_a_past_date_keeps_its_finished_games(engine_factory, monkeypatch):
+    World(monkeypatch, schedule=SCHEDULE, curr=[G_BOS_NYK, G_LAL_LAC], opened=[G_BOS_NYK, G_LAL_LAC], started=['0022600001', '0022600002'])
+    eng = engine_factory.make()
+    eng.target_date = '2026-11-11'
+    assert eng.run() == 0 and len(engine_factory.logged) == 2
 
 
 def test_a_failed_schedule_fetch_is_retried_and_then_exits_non_zero_not_as_an_off_day(engine_factory, monkeypatch, caplog):
